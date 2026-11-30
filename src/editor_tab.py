@@ -148,6 +148,34 @@ class EditorTab(Gtk.Box):
         self._font_provider.load_from_data(css.encode('utf-8'))
 
 
+    def get_text(self):
+        start = self.buffer.get_start_iter()
+        end = self.buffer.get_end_iter()
+        return self.buffer.get_text(start, end, True)
+
+    def set_content(self, text, *, modified=False, title=None, encoding=None,
+                    line_endings=None, file_path=None, zoom_level=None):
+        """Set buffer text for session restore without treating load as a user edit."""
+        self.buffer.handler_block_by_func(self._on_buffer_changed)
+        self.buffer.set_text(text if text is not None else "")
+        self.buffer.handler_unblock_by_func(self._on_buffer_changed)
+
+        if file_path is not None:
+            self.file_path = file_path
+        if title is not None:
+            self._title = title
+        if encoding is not None:
+            self.encoding = encoding
+        if line_endings is not None:
+            self.line_endings = line_endings
+        if zoom_level is not None:
+            self.zoom_level = zoom_level
+            self._apply_font()
+
+        self._is_modified = modified
+        self.emit('title-changed', self._title, self._is_modified)
+        self.emit('status-changed')
+
     def load_file(self, path):
         try:
             with open(path, 'rb') as f:

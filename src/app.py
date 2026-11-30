@@ -25,6 +25,14 @@ class NotepadApp(Adw.Application):
     def do_startup(self):
         Adw.Application.do_startup(self)
         self._load_css()
+        self._apply_default_icon()
+
+    def _apply_default_icon(self):
+        try:
+            from .settings_dialog import apply_custom_icon_from_config
+            apply_custom_icon_from_config()
+        except Exception:
+            Gtk.Window.set_default_icon_name("io.github.CodeSanket6.notepad")
 
     def _load_css(self):
         pkgdatadir = os.environ.get("PKGDATADIR", "")

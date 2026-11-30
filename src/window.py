@@ -18,10 +18,18 @@ from .tab_bar import FluentTabBar
 from .editor_tab import EditorTab
 from .find_replace import FindReplaceBar
 from .goto_dialog import GotoDialog
-from .settings_dialog import SettingsDialog, load_config
+from .settings_dialog import (
+    SettingsDialog,
+    load_config,
+    load_session,
+    save_session,
+    clear_session,
+    resolve_app_icon_path,
+    apply_custom_icon_from_config,
+)
 
 class NotepadWindow(Adw.ApplicationWindow):
-    def __init__(self, app, open_files=None):
+    def __init__(self, app, open_files=None, restore_session=True):
         super().__init__(application=app)
         self.set_title("Notepad")
         self.set_default_size(980, 680)
@@ -64,13 +72,18 @@ class NotepadWindow(Adw.ApplicationWindow):
         # Setup Keyboard Shortcuts
         self._setup_shortcuts()
 
-        # Apply Configuration (Theme, Font, Word wrap)
+        # Persist tabs when the window closes
+        self.connect("close-request", self._on_close_request)
+
+        # Apply Configuration (Theme, Font, Word wrap, icon)
         self.apply_config(self.config)
 
-        # Open initial tabs
+        # Open initial tabs: CLI files take precedence; otherwise restore session
         if open_files:
             for f in open_files:
                 self.open_file_path(f)
+        elif restore_session and self.config.get("persist_tabs", True) and self._restore_session():
+            pass
         else:
             self.new_tab()
 
@@ -80,29 +93,14 @@ class NotepadWindow(Adw.ApplicationWindow):
         self.titlebar_box.add_css_class("notepad-titlebar")
 
         # Notepad App Logo at the far left side of the titlebar
-        icon_candidates = [
-            os.path.expanduser("~/.local/share/icons/hicolor/24x24/apps/io.github.CodeSanket6.notepad.png"),
-            "/app/share/icons/hicolor/24x24/apps/io.github.CodeSanket6.notepad.png",
-            os.path.join(os.path.dirname(__file__), "../assets/notepad.png"),
-            os.path.join(os.path.dirname(__file__), "../data/icons/hicolor/24x24/apps/io.github.CodeSanket6.notepad.png"),
-            "/home/sanket/Downloads/notepad/notepad-linux/assets/notepad.png"
-        ]
-        found_icon = None
-        for p in icon_candidates:
-            if os.path.exists(p):
-                found_icon = p
-                break
-
-        if found_icon:
-            self.app_logo = Gtk.Image.new_from_file(found_icon)
-        else:
-            self.app_logo = Gtk.Image.new_from_icon_name("io.github.CodeSanket6.notepad")
+        self.app_logo = Gtk.Image()
         self.app_logo.set_pixel_size(18)
         self.app_logo.add_css_class("notepad-titlebar-logo")
         self.app_logo.set_margin_start(10)
         self.app_logo.set_margin_end(6)
         self.app_logo.set_valign(Gtk.Align.CENTER)
         self.titlebar_box.append(self.app_logo)
+        self._apply_app_icon(self.config)
 
         # Tabs placed to the right of the app logo (no logo on tabs)
         self.tab_bar = FluentTabBar()
@@ -221,7 +219,7 @@ class NotepadWindow(Adw.ApplicationWindow):
             "print_file": lambda a, p: self.print_file(),
             "close_current_tab": lambda a, p: self.close_active_tab(),
             "close_window": lambda a, p: self.close(),
-            "exit_app": lambda a, p: self.app.quit(),
+            "exit_app": lambda a, p: self._exit_app(),
             "undo": lambda a, p: self._call_tab_action(lambda t: t.buffer.undo() if t.buffer.can_undo() else None),
             "redo": lambda a, p: self._call_tab_action(lambda t: t.buffer.redo() if t.buffer.can_redo() else None),
             "cut": lambda a, p: self._call_tab_action(lambda t: t.buffer.cut_clipboard(self.get_clipboard(), True)),
@@ -346,7 +344,7 @@ class NotepadWindow(Adw.ApplicationWindow):
             self.print_file()
             return True
         if ctrl and keyval in (Gdk.KEY_Q, Gdk.KEY_q):
-            self.app.quit()
+            self._exit_app()
             return True
 
         # Find & Replace
@@ -407,14 +405,16 @@ class NotepadWindow(Adw.ApplicationWindow):
                 return True
         return False
 
-    def new_tab(self, file_path=None):
+    def new_tab(self, file_path=None, title=None, select=True):
         self.tab_seq += 1
         tab_id = f"tab_{self.tab_seq}"
 
-        title = None
-        if not file_path:
+        if not file_path and title is None:
             title = f"Untitled {self.untitled_counter}" if self.untitled_counter > 1 else "Untitled"
             self.untitled_counter += 1
+        elif not file_path and title:
+            # Keep untitled counter ahead of restored "Untitled N" titles
+            self._bump_untitled_counter_from_title(title)
 
         font_family = self.config.get('font_family', 'Consolas')
         font_size = self.config.get('font_size', 11)
@@ -434,9 +434,21 @@ class NotepadWindow(Adw.ApplicationWindow):
         tab.connect("title-changed", lambda t, tit, mod: self._on_tab_title_changed(tab_id, tit, mod))
         tab.connect("status-changed", lambda t: self._update_statusbar_from_tab(tab))
 
-        self._on_tab_selected(tab_id)
-        tab.view.grab_focus()
+        if select:
+            self._on_tab_selected(tab_id)
+            tab.view.grab_focus()
         return tab
+
+    def _bump_untitled_counter_from_title(self, title):
+        if title == "Untitled":
+            self.untitled_counter = max(self.untitled_counter, 2)
+            return
+        if title.startswith("Untitled "):
+            try:
+                n = int(title.split(" ", 1)[1])
+                self.untitled_counter = max(self.untitled_counter, n + 1)
+            except ValueError:
+                pass
 
     def _on_tab_selected(self, tab_id):
         if tab_id in self.tab_widgets:
@@ -662,6 +674,131 @@ class NotepadWindow(Adw.ApplicationWindow):
                 tab.set_font(font_family, font_size)
                 tab.set_word_wrap(wrap)
 
+        self._apply_app_icon(cfg)
+
+        # Turning persist off clears session immediately (also done in settings);
+        # turning it on will save on next close.
+        if not cfg.get("persist_tabs", True):
+            clear_session()
+
+    def _apply_app_icon(self, cfg=None):
+        """Apply custom or default icon to titlebar logo, window, and desktop shell."""
+        cfg = cfg if cfg is not None else self.config
+        self.config = cfg
+        apply_custom_icon_from_config(cfg, window=self)
+
+    def _serialize_session(self):
+        tabs_data = []
+        active_id = self.tab_bar.active_tab_id
+        active_index = 0
+        ordered_ids = list(self.tab_bar.tab_ids) if self.tab_bar.tab_ids else list(self.tab_widgets.keys())
+
+        for tab_id in ordered_ids:
+            tab = self.tab_widgets.get(tab_id)
+            if not tab:
+                continue
+            if tab_id == active_id:
+                active_index = len(tabs_data)
+
+            entry = {
+                "file_path": tab.file_path,
+                "title": tab.title,
+                "is_modified": bool(tab.is_modified),
+                "encoding": tab.encoding,
+                "line_endings": tab.line_endings,
+                "zoom_level": tab.zoom_level,
+                "content": None,
+            }
+            # Persist buffer text for untitled tabs or unsaved edits
+            if not tab.file_path or tab.is_modified:
+                entry["content"] = tab.get_text()
+            tabs_data.append(entry)
+
+        return {"tabs": tabs_data, "active_index": active_index}
+
+    def _persist_session_now(self):
+        if self.config.get("persist_tabs", True):
+            save_session(self._serialize_session())
+        else:
+            clear_session()
+
+    def _on_close_request(self, *args):
+        self._persist_session_now()
+        return False  # allow the window to close
+
+    def _exit_app(self):
+        self._persist_session_now()
+        for win in list(self.app.get_windows()):
+            if win is not self and isinstance(win, NotepadWindow):
+                win._persist_session_now()
+        self.app.quit()
+
+    def _restore_session(self):
+        session = load_session()
+        if not session:
+            return False
+        tabs = session.get("tabs") or []
+        if not tabs:
+            return False
+
+        restored_ids = []
+        for entry in tabs:
+            if not isinstance(entry, dict):
+                continue
+            file_path = entry.get("file_path") or None
+            title = entry.get("title")
+            content = entry.get("content")
+            is_modified = bool(entry.get("is_modified", False))
+            encoding = entry.get("encoding")
+            line_endings = entry.get("line_endings")
+            zoom_level = entry.get("zoom_level")
+            path_ok = bool(file_path and os.path.exists(file_path))
+
+            if path_ok and content is None and not is_modified:
+                tab = self.new_tab(file_path=file_path, select=False)
+                if zoom_level:
+                    tab.zoom_level = zoom_level
+                    tab._apply_font()
+            elif content is not None:
+                display_title = title or (os.path.basename(file_path) if file_path else "Untitled")
+                tab = self.new_tab(file_path=None, title=display_title, select=False)
+                tab.set_content(
+                    content,
+                    modified=is_modified,
+                    title=display_title,
+                    encoding=encoding,
+                    line_endings=line_endings,
+                    file_path=file_path if path_ok else None,
+                    zoom_level=zoom_level,
+                )
+                self.tab_bar.set_tab_title(tab.tab_id, tab.title, tab.is_modified)
+            elif path_ok:
+                tab = self.new_tab(file_path=file_path, select=False)
+                if zoom_level:
+                    tab.zoom_level = zoom_level
+                    tab._apply_font()
+            else:
+                # Missing file and no buffered content — skip
+                continue
+
+            restored_ids.append(tab.tab_id)
+
+        if not restored_ids:
+            return False
+
+        active_index = session.get("active_index", 0)
+        try:
+            active_index = int(active_index)
+        except (TypeError, ValueError):
+            active_index = 0
+        if active_index < 0 or active_index >= len(restored_ids):
+            active_index = 0
+        self._on_tab_selected(restored_ids[active_index])
+        active = self.tab_widgets.get(restored_ids[active_index])
+        if active:
+            active.view.grab_focus()
+        return True
+
     def new_window(self):
-        win = NotepadWindow(self.app)
+        win = NotepadWindow(self.app, restore_session=False)
         win.present()
